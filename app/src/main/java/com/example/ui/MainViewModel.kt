@@ -96,7 +96,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val playlists: StateFlow<List<PlaylistWithCount>> = mediaRepo.playlistsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val isScanning: StateFlow<Boolean> = mediaRepo.isScanning
+    private val _isVaultBusy = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = combine(
+        mediaRepo.isScanning,
+        _isVaultBusy
+    ) { scanning, busy -> scanning || busy }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private val _storageOverview = MutableStateFlow(StorageOverview())
@@ -136,10 +140,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var failedPinAttempts = 0
     private var lockoutJob: Job? = null
 
-    private val _pendingMediaStoreDeleteUris = MutableSharedFlow<List<Uri>>()
-    val pendingMediaStoreDeleteUris: SharedFlow<List<Uri>> = _pendingMediaStoreDeleteUris.asSharedFlow()
+    private val _pendingMediaDeleteRequests = MutableSharedFlow<com.example.data.repository.MediaRepository.DeleteConsentPayload>(
+        extraBufferCapacity = 16
+    )
+    val pendingMediaDeleteRequests: SharedFlow<com.example.data.repository.MediaRepository.DeleteConsentPayload> =
+        _pendingMediaDeleteRequests.asSharedFlow()
 
-    private val _uiMessages = MutableSharedFlow<String>()
+    private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
     init {
@@ -333,7 +340,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playerController.playQueue(queue, idx, resumeFromSavedPosition = true)
     }
 
-    fun playPlaylist(playlistId: Long, items: List<PlaylistItemEntity>) {
+    fun playPlaylist(playlistId: Long, items: List<PlaylistItemEntity>, startIndex: Int = 0) {
         if (items.isEmpty()) return
         val mediaMap = allMedia.value.associateBy { it.uri }
         val queue = items.map { pItem ->
@@ -351,7 +358,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mediaType = if (pItem.mediaType == "AUDIO") MediaType.AUDIO else MediaType.VIDEO
             )
         }
-        playerController.playQueue(queue, 0)
+        playerController.playQueue(queue, startIndex.coerceIn(0, queue.lastIndex))
     }
 
     fun playVaultItem(item: DecryptedVaultItem, onReady: () -> Unit) {
@@ -387,25 +394,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun moveSelectedToVault(items: List<MediaItemModel>) {
+        if (items.isEmpty()) return
+        val lockable = items.filterNot { it.isNetworkStream }
+        if (lockable.isEmpty()) {
+            emitUiMessage("Network streams cannot be locked in Private Vault")
+            return
+        }
         viewModelScope.launch {
-            var moved = 0
-            val pendingDeletes = mutableListOf<Uri>()
-            items.forEach { item ->
-                if (!item.isNetworkStream) {
-                    mediaRepo.moveItemToPrivateVault(item).onSuccess { deleteUri ->
-                        moved++
-                        if (deleteUri != null) pendingDeletes.add(deleteUri)
-                    }
+            _isVaultBusy.value = true
+            try {
+                val activeUri = playerController.uiState.value.currentItem?.uri
+                if (activeUri != null && lockable.any { it.uri == activeUri }) {
+                    playerController.stopAndClearQueue()
                 }
-            }
-            clearSelection()
-            mediaRepo.refreshLibrary()
-            _storageOverview.value = mediaRepo.computeStorageOverview()
-            if (pendingDeletes.isNotEmpty()) {
-                _pendingMediaStoreDeleteUris.emit(pendingDeletes)
-            }
-            if (moved > 0) {
-                _uiMessages.emit("Locked $moved item(s) in Private Vault")
+                var moved = 0
+                var lastError: Throwable? = null
+                val pendingUris = mutableListOf<Uri>()
+                val pendingSenders = mutableListOf<android.content.IntentSender>()
+                lockable.forEach { item ->
+                    mediaRepo.moveItemToPrivateVault(item)
+                        .onSuccess { payload ->
+                            moved++
+                            pendingUris.addAll(payload.mediaStoreUris)
+                            pendingSenders.addAll(payload.recoverableSenders)
+                        }
+                        .onFailure { err ->
+                            lastError = err
+                        }
+                }
+                clearSelection()
+                mediaRepo.refreshLibrary()
+                _storageOverview.value = mediaRepo.computeStorageOverview()
+                val consentPayload = com.example.data.repository.MediaRepository.DeleteConsentPayload(
+                    mediaStoreUris = pendingUris.distinct(),
+                    recoverableSenders = pendingSenders
+                )
+                if (!consentPayload.isEmpty) {
+                    _pendingMediaDeleteRequests.emit(consentPayload)
+                }
+                if (moved > 0) {
+                    _uiMessages.emit("Locked $moved item(s) in Private Vault")
+                } else {
+                    _uiMessages.emit(lastError?.message ?: "Failed to lock selected video")
+                }
+            } finally {
+                _isVaultBusy.value = false
             }
         }
     }
@@ -413,13 +446,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun encryptPickedFilesToVault(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val (count, pendingDeletes) = mediaRepo.encryptPickedUrisToVault(uris)
-            mediaRepo.refreshLibrary()
-            _storageOverview.value = mediaRepo.computeStorageOverview()
-            if (pendingDeletes.isNotEmpty()) {
-                _pendingMediaStoreDeleteUris.emit(pendingDeletes)
+            _isVaultBusy.value = true
+            try {
+                val (count, consentPayload, lastError) = mediaRepo.encryptPickedUrisToVault(uris)
+                mediaRepo.refreshLibrary()
+                _storageOverview.value = mediaRepo.computeStorageOverview()
+                if (!consentPayload.isEmpty) {
+                    _pendingMediaDeleteRequests.emit(consentPayload)
+                }
+                if (count > 0) {
+                    _uiMessages.emit("Locked $count file(s) in Private Vault")
+                } else {
+                    _uiMessages.emit(lastError?.message ?: "Failed to lock selected file(s)")
+                }
+            } finally {
+                _isVaultBusy.value = false
             }
-            _uiMessages.emit("Locked $count file(s) in Private Vault")
         }
     }
 

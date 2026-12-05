@@ -56,6 +56,15 @@ class MediaDiscoveryScanner(private val context: Context) {
 
         queryMediaStore(MediaType.AUDIO).forEach { item ->
             itemsByUri[item.uri] = item
+            foldersById.getOrPut("ms:${item.folderPath}") {
+                FolderAccumulator(
+                    id = "ms:${item.folderPath}",
+                    name = item.folderName,
+                    path = item.folderPath,
+                    treeUri = null,
+                    isSafTree = false
+                )
+            }.add(item)
         }
 
         // 2. Scan app-accessible external media/movies/music directories
@@ -234,17 +243,15 @@ class MediaDiscoveryScanner(private val context: Context) {
                     artworkUri = if (isVideo) uriStr else null
                 )
                 itemsByUri[uriStr] = model
-                if (isVideo) {
-                    foldersById.getOrPut(folderKey) {
-                        FolderAccumulator(
-                            id = folderKey,
-                            name = dir.name,
-                            path = dir.absolutePath,
-                            treeUri = null,
-                            isSafTree = false
-                        )
-                    }.add(model)
-                }
+                foldersById.getOrPut(folderKey) {
+                    FolderAccumulator(
+                        id = folderKey,
+                        name = dir.name,
+                        path = dir.absolutePath,
+                        treeUri = null,
+                        isSafTree = false
+                    )
+                }.add(model)
             }
         }
     }
@@ -300,17 +307,15 @@ class MediaDiscoveryScanner(private val context: Context) {
                     isSafDocument = true
                 )
                 itemsByUri[docUri] = model
-                if (isVideo) {
-                    foldersById.getOrPut(folderKey) {
-                        FolderAccumulator(
-                            id = folderKey,
-                            name = folderName,
-                            path = treeUriString,
-                            treeUri = treeUriString,
-                            isSafTree = true
-                        )
-                    }.add(model)
-                }
+                foldersById.getOrPut(folderKey) {
+                    FolderAccumulator(
+                        id = folderKey,
+                        name = folderName,
+                        path = treeUriString,
+                        treeUri = treeUriString,
+                        isSafTree = true
+                    )
+                }.add(model)
             }
         }
     }

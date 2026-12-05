@@ -106,4 +106,23 @@ class FreeVideoUnitTests {
         assertEquals(false, com.example.data.preferences.PreferencesRepository.verifyPinHash("135790", hashA))
         assertEquals(false, com.example.data.preferences.PreferencesRepository.verifyPinHash("", hashA))
     }
+
+    @Test
+    fun chunkedVaultEncryptionRoundTripsMultiChunkPayloads() {
+        val keyGen = javax.crypto.KeyGenerator.getInstance("AES")
+        keyGen.init(256)
+        val secretKey = keyGen.generateKey()
+
+        val manager = com.example.security.VaultCryptoManager(context = null, keyOverride = secretKey)
+        // 1.3 MB payload spanning multiple 512KB chunks
+        val original = ByteArray(1_300_000) { idx -> (idx * 31 + 7).toByte() }
+        val encryptedOut = java.io.ByteArrayOutputStream()
+        manager.encryptStreamV2(java.io.ByteArrayInputStream(original), encryptedOut)
+        val encryptedBytes = encryptedOut.toByteArray()
+
+        assertTrue(encryptedBytes.size > original.size)
+        val decryptedOut = java.io.ByteArrayOutputStream()
+        manager.decryptStream({ java.io.ByteArrayInputStream(encryptedBytes) }, decryptedOut)
+        assertTrue(original.contentEquals(decryptedOut.toByteArray()))
+    }
 }

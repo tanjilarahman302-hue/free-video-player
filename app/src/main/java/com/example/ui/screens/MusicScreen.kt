@@ -65,6 +65,8 @@ import com.example.util.Formatters
 fun MusicScreen(
     tracks: List<MediaItemModel>,
     currentPlayingUri: String?,
+    hasMediaPermission: Boolean = true,
+    onRequestMediaPermission: () -> Unit = {},
     onImportAudio: () -> Unit,
     onPlayTrack: (MediaItemModel, List<MediaItemModel>) -> Unit,
     onShufflePlay: (List<MediaItemModel>) -> Unit,
@@ -143,9 +145,13 @@ fun MusicScreen(
             GlassEmptyState(
                 icon = Icons.Rounded.MusicNote,
                 title = "No Audio Tracks Yet",
-                subtitle = "Supports MP3, AAC, WAV, FLAC, M4A, OGG & OPUS with background playback, lock-screen controls & hardware equalizer.",
-                primaryLabel = "Import Audio Files",
-                onPrimaryClick = onImportAudio
+                subtitle = if (hasMediaPermission) {
+                    "Supports MP3, AAC, WAV, FLAC, M4A, OGG & OPUS with background playback, lock-screen controls & hardware equalizer."
+                } else {
+                    "Allow audio access so FREE VIDEO automatically lists all songs and audio files from your phone."
+                },
+                primaryLabel = if (hasMediaPermission) "Import Audio Files" else "Allow Audio Access",
+                onPrimaryClick = if (hasMediaPermission) onImportAudio else onRequestMediaPermission
             )
         } else {
             LazyColumn(

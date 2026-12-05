@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -498,10 +499,13 @@ private fun FreeVideoAppContent(
     val biometricAvailable = remember(activity) { BiometricAuthHelper.canAuthenticate(activity) }
     val biometricAllowed = preferences.biometricEnabled && biometricAvailable
 
+    var hasMediaPermission by remember { mutableStateOf(hasMediaReadPermissions(activity)) }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                hasMediaPermission = hasMediaReadPermissions(activity)
                 viewModel.refreshLibrary()
             }
         }
@@ -518,22 +522,24 @@ private fun FreeVideoAppContent(
     var detailsTarget by remember { mutableStateOf<MediaItemModel?>(null) }
     var playlistPickerItems by remember { mutableStateOf<List<MediaItemModel>?>(null) }
 
-    // Notification permission request for Android 13+ MediaNotification
-    val notifPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-        onResult = {}
+    // Runtime media access (Videos & Audio) + Android 13+ notification permissions
+    val permissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+        onResult = {
+            hasMediaPermission = hasMediaReadPermissions(activity)
+            viewModel.refreshLibrary()
+        }
     )
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                activity,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+        val missing = requiredStartupPermissions(activity)
+        if (missing.isNotEmpty()) {
+            (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
+            permissionsLauncher.launch(missing.toTypedArray())
         }
+    }
+    val requestMediaPermission: () -> Unit = {
+        (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
+        permissionsLauncher.launch(requiredMediaPermissions())
     }
 
     LaunchedEffect(Unit) {
@@ -542,19 +548,51 @@ private fun FreeVideoAppContent(
         }
     }
 
-    // MediaStore batch delete consent on Android 11+ when moving public gallery items into Vault
+    // MediaStore delete consent on Android 10 (RecoverableSecurityException) & Android 11+ (createDeleteRequest)
+    var remainingSenders by remember { mutableStateOf<List<android.content.IntentSender>>(emptyList()) }
+    var launchDeleteIntentSender by remember { mutableStateOf<((IntentSenderRequest) -> Unit)?>(null) }
     val mediaStoreDeleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult(),
-        onResult = { viewModel.refreshLibrary() }
+        onResult = { result ->
+            if (remainingSenders.isNotEmpty()) {
+                val next = remainingSenders.first()
+                remainingSenders = remainingSenders.drop(1)
+                (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
+                runCatching {
+                    launchDeleteIntentSender?.invoke(IntentSenderRequest.Builder(next).build())
+                }
+            }
+            viewModel.refreshLibrary()
+            if (result.resultCode == android.app.Activity.RESULT_OK) {
+                viewModel.emitUiMessage("Video locked and hidden from device gallery")
+            } else {
+                viewModel.emitUiMessage("Hidden inside FREE VIDEO Vault (gallery copy kept)")
+            }
+        }
     )
+    launchDeleteIntentSender = { req -> mediaStoreDeleteLauncher.launch(req) }
     LaunchedEffect(Unit) {
-        viewModel.pendingMediaStoreDeleteUris.collect { uris ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && uris.isNotEmpty()) {
+        viewModel.pendingMediaDeleteRequests.collect { payload ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && payload.mediaStoreUris.isNotEmpty()) {
                 runCatching {
                     (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
-                    val pendingIntent = MediaStore.createDeleteRequest(activity.contentResolver, uris)
+                    val pendingIntent = MediaStore.createDeleteRequest(
+                        activity.contentResolver,
+                        payload.mediaStoreUris
+                    )
                     mediaStoreDeleteLauncher.launch(
                         IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                    )
+                }.onFailure {
+                    viewModel.emitUiMessage("Hidden inside FREE VIDEO Vault")
+                }
+            } else if (payload.recoverableSenders.isNotEmpty()) {
+                val first = payload.recoverableSenders.first()
+                remainingSenders = payload.recoverableSenders.drop(1)
+                runCatching {
+                    (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
+                    mediaStoreDeleteLauncher.launch(
+                        IntentSenderRequest.Builder(first).build()
                     )
                 }
             }
@@ -707,6 +745,8 @@ private fun FreeVideoAppContent(
                         favorites = favorites,
                         folders = folders,
                         playlists = playlists,
+                        hasMediaPermission = hasMediaPermission,
+                        onRequestMediaPermission = requestMediaPermission,
                         onOpenSearch = { navController.navigate(SearchRoute) },
                         onOpenSettings = { navController.navigate(SettingsRoute) },
                         onOpenAllVideos = { navController.navigate(VideosRoute) },
@@ -745,6 +785,8 @@ private fun FreeVideoAppContent(
                         searchQuery = searchQuery,
                         selectedUris = selectedUris,
                         isScanning = isScanning,
+                        hasMediaPermission = hasMediaPermission,
+                        onRequestMediaPermission = requestMediaPermission,
                         onSearchChange = viewModel::updateSearchQuery,
                         onToggleLayout = {
                             val next = if (preferences.layoutMode == LayoutMode.GRID) LayoutMode.LIST else LayoutMode.GRID
@@ -810,6 +852,8 @@ private fun FreeVideoAppContent(
                     MusicScreen(
                         tracks = audioTracks,
                         currentPlayingUri = playbackState.currentItem?.uri,
+                        hasMediaPermission = hasMediaPermission,
+                        onRequestMediaPermission = requestMediaPermission,
                         onImportAudio = {
                             (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
                             audioPickerLauncher.launch(arrayOf("audio/*"))
@@ -1031,6 +1075,13 @@ private fun FreeVideoAppContent(
                                 navController.navigate(if (firstType == "AUDIO") AudioPlayerRoute else VideoPlayerRoute)
                             }
                         },
+                        onPlayItem = { startIndex ->
+                            if (items.isNotEmpty()) {
+                                viewModel.playPlaylist(route.playlistId, items, startIndex)
+                                val itemType = items.getOrNull(startIndex)?.mediaType ?: items.first().mediaType
+                                navController.navigate(if (itemType == "AUDIO") AudioPlayerRoute else VideoPlayerRoute)
+                            }
+                        },
                         onRenamePlaylist = { viewModel.renamePlaylist(route.playlistId, it) },
                         onDeletePlaylist = { viewModel.deletePlaylist(route.playlistId) },
                         onMoveItem = { from, to -> viewModel.movePlaylistItem(route.playlistId, items, from, to) },
@@ -1108,7 +1159,7 @@ private fun FreeVideoAppContent(
 
     playlistPickerItems?.let { itemsToAdd ->
         PlaylistPickerDialog(
-            playlists = playlists,
+            playlists = playlists.filterNot { it.id == com.example.data.repository.MediaRepository.AUTO_AUDIO_PLAYLIST_ID },
             onDismiss = { playlistPickerItems = null },
             onSelectPlaylist = { plId ->
                 viewModel.addItemsToPlaylist(plId, itemsToAdd)
@@ -1254,3 +1305,34 @@ private fun FreeVideoAppContent(
         )
     }
 }
+
+private fun requiredMediaPermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO
+        )
+    } else {
+        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+private fun hasMediaReadPermissions(context: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+    } else {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+
+private fun requiredStartupPermissions(context: Context): List<String> {
+    val permissions = buildList {
+        addAll(requiredMediaPermissions())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    return permissions.filter { perm ->
+        ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
+    }
+}
+

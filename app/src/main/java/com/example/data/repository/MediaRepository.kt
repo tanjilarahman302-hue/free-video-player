@@ -1,14 +1,18 @@
 package com.example.data.repository
 
+import android.app.RecoverableSecurityException
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.example.data.local.FreeVideoDatabase
 import com.example.data.local.ImportedMediaEntity
@@ -48,10 +52,20 @@ class MediaRepository(
     private val _isScanning = MutableStateFlow(false)
     val isScanning: Flow<Boolean> = _isScanning
 
+    data class DeleteConsentPayload(
+        val mediaStoreUris: List<Uri> = emptyList(),
+        val recoverableSenders: List<IntentSender> = emptyList()
+    ) {
+        val isEmpty: Boolean get() = mediaStoreUris.isEmpty() && recoverableSenders.isEmpty()
+    }
+
     private fun buildVaultExclusionSet(records: List<MediaRecordEntity>): Set<String> = buildSet {
         records.filter { it.isPrivateVault }.forEach { rec ->
             add(rec.uri)
-            rec.sourceUri?.let { add(it) }
+            rec.sourceUri
+                ?.split('|')
+                ?.filter { it.isNotBlank() }
+                ?.forEach { add(it) }
         }
     }
 
@@ -88,18 +102,18 @@ class MediaRepository(
         scannedFolders,
         allMediaFlow
     ) { folders, publicMedia ->
-        val publicVideos = publicMedia.filter { it.mediaType == MediaType.VIDEO }
         folders.mapNotNull { folder ->
-            val matching = publicVideos.filter {
+            val matching = publicMedia.filter {
                 it.folderPath == folder.path || it.folderName == folder.name
             }
             if (matching.isEmpty() && !folder.isSafTree) {
                 null
             } else {
+                val previewVideo = matching.firstOrNull { it.mediaType == MediaType.VIDEO }
                 folder.copy(
                     itemCount = matching.size,
                     totalSizeBytes = matching.sumOf { it.sizeBytes },
-                    previewUri = matching.firstOrNull()?.uri ?: folder.previewUri
+                    previewUri = previewVideo?.uri ?: matching.firstOrNull()?.uri ?: folder.previewUri
                 )
             }
         }
@@ -135,12 +149,37 @@ class MediaRepository(
 
     val vaultItemsFlow: Flow<List<MediaRecordEntity>> = recordDao.observeVaultItems()
 
+    companion object {
+        const val AUTO_AUDIO_PLAYLIST_ID = -1L
+    }
+
     val playlistsFlow: Flow<List<PlaylistWithCount>> = combine(
         playlistDao.observePlaylists(),
-        playlistDao.observeAllPlaylistItems()
-    ) { playlists, items ->
-        val grouped = items.groupBy { it.playlistId }
-        playlists.map { pl ->
+        playlistDao.observeAllPlaylistItems(),
+        allMediaFlow,
+        recordDao.observeVaultItems()
+    ) { playlists, items, allMedia, vaultRecords ->
+        val vaultSet = buildVaultExclusionSet(vaultRecords)
+        val audioItems = allMedia.filter { it.mediaType == MediaType.AUDIO }
+        val autoAudioPlaylist = if (audioItems.isNotEmpty()) {
+            listOf(
+                PlaylistWithCount(
+                    id = AUTO_AUDIO_PLAYLIST_ID,
+                    name = "All Audio",
+                    itemCount = audioItems.size,
+                    totalDurationMs = audioItems.sumOf { it.durationMs },
+                    coverUri = audioItems.firstOrNull()?.artworkUri ?: audioItems.firstOrNull()?.uri,
+                    updatedAt = audioItems.maxOfOrNull { it.dateModifiedSec } ?: 0L
+                )
+            )
+        } else {
+            emptyList()
+        }
+
+        val grouped = items
+            .filterNot { isUriLockedInVault(it.mediaUri, vaultSet) }
+            .groupBy { it.playlistId }
+        val customPlaylists = playlists.map { pl ->
             val plItems = grouped[pl.id].orEmpty()
             PlaylistWithCount(
                 id = pl.id,
@@ -151,10 +190,37 @@ class MediaRepository(
                 updatedAt = pl.updatedAt
             )
         }
+        autoAudioPlaylist + customPlaylists
     }
 
     fun observePlaylistItems(playlistId: Long): Flow<List<PlaylistItemEntity>> =
-        playlistDao.observeItemsForPlaylist(playlistId)
+        if (playlistId == AUTO_AUDIO_PLAYLIST_ID) {
+            combine(allMediaFlow, kotlinx.coroutines.flow.flowOf(Unit)) { media, _ ->
+                media.filter { it.mediaType == MediaType.AUDIO }
+                    .mapIndexed { idx, track ->
+                        PlaylistItemEntity(
+                            id = (idx + 1).toLong(),
+                            playlistId = AUTO_AUDIO_PLAYLIST_ID,
+                            mediaUri = track.uri,
+                            title = track.title,
+                            folderName = track.folderName,
+                            durationMs = track.durationMs,
+                            sizeBytes = track.sizeBytes,
+                            mediaType = MediaType.AUDIO.name,
+                            positionOrder = idx,
+                            addedAt = track.dateAddedSec * 1000L
+                        )
+                    }
+            }
+        } else {
+            combine(
+                playlistDao.observeItemsForPlaylist(playlistId),
+                recordDao.observeVaultItems()
+            ) { items, vaultRecords ->
+                val vaultSet = buildVaultExclusionSet(vaultRecords)
+                items.filterNot { isUriLockedInVault(it.mediaUri, vaultSet) }
+            }
+        }
 
     suspend fun refreshLibrary() {
         _isScanning.value = true
@@ -348,14 +414,17 @@ class MediaRepository(
     }
 
     suspend fun renamePlaylist(playlistId: Long, newName: String) {
+        if (playlistId == AUTO_AUDIO_PLAYLIST_ID) return
         playlistDao.renamePlaylist(playlistId, newName.trim())
     }
 
     suspend fun deletePlaylist(playlistId: Long) {
+        if (playlistId == AUTO_AUDIO_PLAYLIST_ID) return
         playlistDao.deletePlaylist(playlistId)
     }
 
     suspend fun addItemsToPlaylist(playlistId: Long, items: List<MediaItemModel>) {
+        if (playlistId == AUTO_AUDIO_PLAYLIST_ID) return
         val startOrder = playlistDao.getMaxOrder(playlistId) + 1
         val entities = items.mapIndexed { index, item ->
             PlaylistItemEntity(
@@ -377,6 +446,7 @@ class MediaRepository(
     }
 
     suspend fun reorderPlaylist(playlistId: Long, orderedItemIds: List<Long>) {
+        if (playlistId == AUTO_AUDIO_PLAYLIST_ID) return
         playlistDao.reorderPlaylistItems(playlistId, orderedItemIds)
     }
 
@@ -418,10 +488,23 @@ class MediaRepository(
         }
     }
 
-    suspend fun moveItemToPrivateVault(item: MediaItemModel): Result<Uri?> {
+    suspend fun moveItemToPrivateVault(item: MediaItemModel): Result<DeleteConsentPayload> = withContext(Dispatchers.IO) {
         val sourceUri = Uri.parse(item.uri)
         val result = vaultCryptoManager.encryptUriToVault(sourceUri)
-        return result.map { file ->
+        result.map { file ->
+            val resolvedMediaStore = resolveUnderlyingMediaStoreUri(
+                uri = sourceUri,
+                displayNameHint = item.displayName,
+                sizeBytesHint = item.sizeBytes,
+                isVideoHint = item.mediaType == MediaType.VIDEO
+            )
+            val matchedUris = listOfNotNull(sourceUri, resolvedMediaStore)
+                .distinctBy { it.toString() }
+            val sourceDigests = matchedUris
+                .map { vaultCryptoManager.digestSourceUri(it.toString()) }
+                .distinct()
+                .joinToString("|")
+
             val encryptedMeta = vaultCryptoManager.encryptMetadata(
                 VaultCryptoManager.VaultMetadataPayload(
                     title = item.title,
@@ -443,30 +526,50 @@ class MediaRepository(
                     mimeType = "application/octet-stream",
                     isPrivateVault = true,
                     vaultFileName = file.name,
-                    sourceUri = vaultCryptoManager.digestSourceUri(item.uri),
+                    sourceUri = sourceDigests,
                     encryptedMetadata = encryptedMeta
                 )
             )
-            recordDao.deleteByUri(item.uri)
-            sourcesDao.deleteImportedMedia(item.uri)
-            scannedItems.update { list -> list.filterNot { it.uri == item.uri } }
+            matchedUris.forEach { target ->
+                val uriStr = target.toString()
+                recordDao.deleteByUri(uriStr)
+                sourcesDao.deleteImportedMedia(uriStr)
+            }
+            val matchedSet = matchedUris.map { it.toString() }.toSet()
+            scannedItems.update { list -> list.filterNot { it.uri in matchedSet } }
 
-            tryDeleteOriginalSource(sourceUri)
+            tryDeleteOriginalSources(matchedUris)
         }
     }
 
-    suspend fun encryptPickedUrisToVault(uris: List<Uri>): Pair<Int, List<Uri>> {
+    suspend fun encryptPickedUrisToVault(uris: List<Uri>): Triple<Int, DeleteConsentPayload, Throwable?> {
         var encryptedCount = 0
-        val pendingDeletes = mutableListOf<Uri>()
+        val pendingUris = mutableListOf<Uri>()
+        val pendingSenders = mutableListOf<IntentSender>()
+        var lastError: Throwable? = null
         withContext(Dispatchers.IO) {
             for (uri in uris) {
                 val inspected = scanner.inspectSingleUri(uri)
+                val (queriedName, queriedSize) = queryOpenableNameAndSize(uri)
                 val result = vaultCryptoManager.encryptUriToVault(uri)
                 result.onSuccess { file ->
-                    val realTitle = inspected?.title ?: uri.lastPathSegment ?: "Locked Media"
-                    val realDisplay = uri.lastPathSegment?.takeIf { '.' in it } ?: "$realTitle.mp4"
-                    val realMime = inspected?.mimeType ?: "video/mp4"
-                    val realType = inspected?.mediaType ?: MediaType.VIDEO.name
+                    val realTitle = inspected?.title ?: queriedName?.substringBeforeLast('.') ?: uri.lastPathSegment ?: "Locked Media"
+                    val realDisplay = queriedName ?: uri.lastPathSegment?.takeIf { '.' in it } ?: "$realTitle.mp4"
+                    val realMime = inspected?.mimeType ?: context.contentResolver.getType(uri) ?: "video/mp4"
+                    val realType = inspected?.mediaType ?: if (realMime.startsWith("audio/")) MediaType.AUDIO.name else MediaType.VIDEO.name
+                    val resolvedMediaStore = resolveUnderlyingMediaStoreUri(
+                        uri = uri,
+                        displayNameHint = realDisplay,
+                        sizeBytesHint = inspected?.sizeBytes ?: queriedSize,
+                        isVideoHint = realType != MediaType.AUDIO.name
+                    )
+                    val matchedUris = listOfNotNull(uri, resolvedMediaStore)
+                        .distinctBy { it.toString() }
+                    val sourceDigests = matchedUris
+                        .map { vaultCryptoManager.digestSourceUri(it.toString()) }
+                        .distinct()
+                        .joinToString("|")
+
                     val encryptedMeta = vaultCryptoManager.encryptMetadata(
                         VaultCryptoManager.VaultMetadataPayload(
                             title = realTitle,
@@ -488,41 +591,193 @@ class MediaRepository(
                             mimeType = "application/octet-stream",
                             isPrivateVault = true,
                             vaultFileName = file.name,
-                            sourceUri = vaultCryptoManager.digestSourceUri(uri.toString()),
+                            sourceUri = sourceDigests,
                             encryptedMetadata = encryptedMeta
                         )
                     )
-                    sourcesDao.deleteImportedMedia(uri.toString())
-                    tryDeleteOriginalSource(uri)?.let { pendingDeletes.add(it) }
+                    matchedUris.forEach { target ->
+                        val uriStr = target.toString()
+                        recordDao.deleteByUri(uriStr)
+                        sourcesDao.deleteImportedMedia(uriStr)
+                    }
+                    val matchedSet = matchedUris.map { it.toString() }.toSet()
+                    scannedItems.update { list -> list.filterNot { it.uri in matchedSet } }
+
+                    val deletePayload = tryDeleteOriginalSources(matchedUris)
+                    pendingUris.addAll(deletePayload.mediaStoreUris)
+                    pendingSenders.addAll(deletePayload.recoverableSenders)
                     encryptedCount++
+                }.onFailure { err ->
+                    lastError = err
                 }
             }
         }
-        return encryptedCount to pendingDeletes
+        return Triple(
+            encryptedCount,
+            DeleteConsentPayload(pendingUris.distinct(), pendingSenders),
+            lastError
+        )
     }
 
-    private fun tryDeleteOriginalSource(sourceUri: Uri): Uri? {
-        return when {
-            sourceUri.scheme == "file" -> {
-                sourceUri.path?.let { runCatching { File(it).delete() } }
-                null
-            }
-            DocumentsContract.isDocumentUri(context, sourceUri) -> {
-                runCatching { DocumentsContract.deleteDocument(context.contentResolver, sourceUri) }
-                null
-            }
-            sourceUri.authority == MediaStore.AUTHORITY -> {
-                val deleted = runCatching {
-                    context.contentResolver.delete(sourceUri, null, null) > 0
-                }.getOrDefault(false)
-                if (!deleted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    sourceUri
-                } else {
-                    null
+    private fun tryDeleteOriginalSources(targets: List<Uri>): DeleteConsentPayload {
+        val pendingUris = mutableListOf<Uri>()
+        val pendingSenders = mutableListOf<IntentSender>()
+        for (sourceUri in targets) {
+            when {
+                sourceUri.scheme == "file" -> {
+                    sourceUri.path?.let { runCatching { File(it).delete() } }
+                }
+                isStandardMediaStoreItemUri(sourceUri) -> {
+                    try {
+                        val deletedRows = context.contentResolver.delete(sourceUri, null, null)
+                        if (deletedRows <= 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            pendingUris.add(sourceUri)
+                        }
+                    } catch (sec: SecurityException) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            pendingUris.add(sourceUri)
+                        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                            pendingSenders.add(sec.userAction.actionIntent.intentSender)
+                        }
+                    } catch (_: Throwable) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            pendingUris.add(sourceUri)
+                        }
+                    }
+                }
+                DocumentsContract.isDocumentUri(context, sourceUri) &&
+                    sourceUri.authority != "com.android.providers.media.documents" -> {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, sourceUri) }
                 }
             }
-            else -> null
         }
+        return DeleteConsentPayload(pendingUris.distinct(), pendingSenders)
+    }
+
+    private fun isStandardMediaStoreItemUri(uri: Uri): Boolean {
+        if (uri.authority != MediaStore.AUTHORITY) return false
+        val path = uri.path ?: return false
+        // Exclude Android Photo Picker URIs (createDeleteRequest rejects them)
+        if (path.contains("picker", ignoreCase = true)) return false
+        return uri.lastPathSegment?.toLongOrNull() != null
+    }
+
+    private fun resolveUnderlyingMediaStoreUri(
+        uri: Uri,
+        displayNameHint: String?,
+        sizeBytesHint: Long,
+        isVideoHint: Boolean?
+    ): Uri? {
+        if (isStandardMediaStoreItemUri(uri)) return uri
+
+        // 1. Resolve MediaDocumentsProvider ("video:123" / "audio:123")
+        if (uri.authority == "com.android.providers.media.documents" && DocumentsContract.isDocumentUri(context, uri)) {
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            if (!docId.isNullOrBlank() && ':' in docId) {
+                val type = docId.substringBefore(':')
+                val id = docId.substringAfter(':').toLongOrNull()
+                if (id != null) {
+                    val collection = when (type) {
+                        "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                        else -> null
+                    }
+                    if (collection != null) {
+                        val candidate = ContentUris.withAppendedId(collection, id)
+                        if (mediaStoreRowExists(candidate)) return candidate
+                    }
+                }
+            }
+        }
+
+        // 2. Resolve Photo Picker URI with embedded "/media/<id>"
+        if (uri.authority == MediaStore.AUTHORITY && uri.path?.contains("picker", ignoreCase = true) == true) {
+            val id = uri.lastPathSegment?.toLongOrNull()
+            if (id != null) {
+                val collection = if (isVideoHint == false) {
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
+                val candidate = ContentUris.withAppendedId(collection, id)
+                if (mediaStoreRowExists(candidate)) return candidate
+            }
+        }
+
+        // 3. Fallback lookup by DISPLAY_NAME + SIZE in MediaStore
+        val (queriedName, queriedSize) = queryOpenableNameAndSize(uri)
+        val name = (displayNameHint?.takeIf { it.isNotBlank() } ?: queriedName)
+            ?.substringAfterLast('/')
+        val size = if (sizeBytesHint > 0L) sizeBytesHint else queriedSize
+        if (name.isNullOrBlank()) return null
+
+        val collections = when (isVideoHint) {
+            true -> listOf(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            false -> listOf(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI)
+            null -> listOf(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, MediaStore.Audio.Media.EXTERNAL_CONTENT_URI)
+        }
+
+        for (collection in collections) {
+            val selection = if (size > 0L) {
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.SIZE} = ?"
+            } else {
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            }
+            val args = if (size > 0L) arrayOf(name, size.toString()) else arrayOf(name)
+            runCatching {
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    selection,
+                    args,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(0)
+                        return ContentUris.withAppendedId(collection, id)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun mediaStoreRowExists(uri: Uri): Boolean {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns._ID),
+                null,
+                null,
+                null
+            )?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun queryOpenableNameAndSize(uri: Uri): Pair<String?, Long> {
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { File(it) }
+            return file?.name to (file?.length() ?: 0L)
+        }
+        return runCatching {
+            var name: String? = null
+            var size = 0L
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) name = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+                }
+            }
+            name to size
+        }.getOrDefault(null to 0L)
     }
 
     fun decryptVaultRecords(records: List<MediaRecordEntity>): List<DecryptedVaultItem> {

@@ -79,6 +79,8 @@ fun VideosScreen(
     searchQuery: String,
     selectedUris: Set<String>,
     isScanning: Boolean,
+    hasMediaPermission: Boolean = true,
+    onRequestMediaPermission: () -> Unit = {},
     onSearchChange: (String) -> Unit,
     onToggleLayout: () -> Unit,
     onSortChange: (SortField, SortOrder) -> Unit,
@@ -290,11 +292,15 @@ fun VideosScreen(
             GlassEmptyState(
                 icon = Icons.Rounded.VideoLibrary,
                 title = "No Videos Found",
-                subtitle = "Pick videos using Android Photo Picker / Files or open an HTTP/HTTPS stream URL.",
-                primaryLabel = stringResource(R.string.import_media),
-                onPrimaryClick = onImportVideos,
-                secondaryLabel = stringResource(R.string.network_stream),
-                onSecondaryClick = onOpenNetworkStream
+                subtitle = if (hasMediaPermission) {
+                    "No videos matched on your device. You can also import videos or open an HTTP/HTTPS stream."
+                } else {
+                    "Allow media access so FREE VIDEO automatically lists all videos from your phone."
+                },
+                primaryLabel = if (hasMediaPermission) stringResource(R.string.import_media) else "Allow Media Access",
+                onPrimaryClick = if (hasMediaPermission) onImportVideos else onRequestMediaPermission,
+                secondaryLabel = if (hasMediaPermission) stringResource(R.string.network_stream) else stringResource(R.string.import_media),
+                onSecondaryClick = if (hasMediaPermission) onOpenNetworkStream else onImportVideos
             )
         } else if (layoutMode == LayoutMode.GRID) {
             LazyVerticalGrid(

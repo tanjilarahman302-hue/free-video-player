@@ -78,6 +78,7 @@ fun PlaylistDetailScreen(
     items: List<PlaylistItemEntity>,
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
+    onPlayItem: (Int) -> Unit = { onPlayAll() },
     onRenamePlaylist: (String) -> Unit,
     onDeletePlaylist: () -> Unit,
     onMoveItem: (from: Int, to: Int) -> Unit,
@@ -87,6 +88,7 @@ fun PlaylistDetailScreen(
     BackHandler { onBack() }
     val palette = LocalGlassPalette.current
     var showRename by remember { mutableStateOf(false) }
+    val isAutoPlaylist = playlist?.id == com.example.data.repository.MediaRepository.AUTO_AUDIO_PLAYLIST_ID
 
     Column(
         modifier = modifier
@@ -113,20 +115,22 @@ fun PlaylistDetailScreen(
                     Text("${items.size} items", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LiquidGlassIconButton(
-                    icon = Icons.Rounded.DriveFileRenameOutline,
-                    contentDescription = "Rename Playlist",
-                    onClick = { showRename = true }
-                )
-                LiquidGlassIconButton(
-                    icon = Icons.Rounded.Delete,
-                    contentDescription = "Delete Playlist",
-                    onClick = {
-                        onDeletePlaylist()
-                        onBack()
-                    }
-                )
+            if (!isAutoPlaylist) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LiquidGlassIconButton(
+                        icon = Icons.Rounded.DriveFileRenameOutline,
+                        contentDescription = "Rename Playlist",
+                        onClick = { showRename = true }
+                    )
+                    LiquidGlassIconButton(
+                        icon = Icons.Rounded.Delete,
+                        contentDescription = "Delete Playlist",
+                        onClick = {
+                            onDeletePlaylist()
+                            onBack()
+                        }
+                    )
+                }
             }
         }
 
@@ -152,7 +156,11 @@ fun PlaylistDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 itemsIndexed(items, key = { _, it -> it.id }) { idx, item ->
-                    LiquidGlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+                    LiquidGlassSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        onClick = { onPlayItem(idx) }
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -169,20 +177,22 @@ fun PlaylistDetailScreen(
                                 Text(item.title, style = MaterialTheme.typography.titleSmall, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(Formatters.formatDuration(item.durationMs), style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                             }
-                            IconButton(
-                                onClick = { if (idx > 0) onMoveItem(idx, idx - 1) },
-                                enabled = idx > 0
-                            ) {
-                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move Up", tint = palette.textSecondary)
-                            }
-                            IconButton(
-                                onClick = { if (idx < items.lastIndex) onMoveItem(idx, idx + 1) },
-                                enabled = idx < items.lastIndex
-                            ) {
-                                Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move Down", tint = palette.textSecondary)
-                            }
-                            IconButton(onClick = { onRemoveItem(item.id) }) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "Remove", tint = palette.textMuted)
+                            if (!isAutoPlaylist) {
+                                IconButton(
+                                    onClick = { if (idx > 0) onMoveItem(idx, idx - 1) },
+                                    enabled = idx > 0
+                                ) {
+                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move Up", tint = palette.textSecondary)
+                                }
+                                IconButton(
+                                    onClick = { if (idx < items.lastIndex) onMoveItem(idx, idx + 1) },
+                                    enabled = idx < items.lastIndex
+                                ) {
+                                    Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move Down", tint = palette.textSecondary)
+                                }
+                                IconButton(onClick = { onRemoveItem(item.id) }) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Remove", tint = palette.textMuted)
+                                }
                             }
                         }
                     }

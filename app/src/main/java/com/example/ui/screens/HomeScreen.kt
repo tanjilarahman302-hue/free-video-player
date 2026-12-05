@@ -82,6 +82,8 @@ fun HomeScreen(
     favorites: List<MediaItemModel>,
     folders: List<FolderSummary>,
     playlists: List<PlaylistWithCount>,
+    hasMediaPermission: Boolean = true,
+    onRequestMediaPermission: () -> Unit = {},
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAllVideos: () -> Unit,
@@ -281,9 +283,13 @@ fun HomeScreen(
                 GlassEmptyState(
                     icon = Icons.Rounded.PlayArrow,
                     title = "Welcome to FREE VIDEO",
-                    subtitle = "Import videos from your device, link a folder via Storage Access Framework, or play an HTTP/HTTPS network stream.",
-                    primaryLabel = stringResource(R.string.import_media),
-                    onPrimaryClick = onImportVideos,
+                    subtitle = if (hasMediaPermission) {
+                        "No local videos or audio files found yet. Add a folder or play an HTTP/HTTPS stream."
+                    } else {
+                        "Allow media access so FREE VIDEO automatically displays all videos and audio on your device."
+                    },
+                    primaryLabel = if (hasMediaPermission) stringResource(R.string.import_media) else "Allow Media Access",
+                    onPrimaryClick = if (hasMediaPermission) onImportVideos else onRequestMediaPermission,
                     secondaryLabel = stringResource(R.string.add_folder),
                     onSecondaryClick = onAddFolder
                 )
@@ -344,19 +350,27 @@ fun HomeScreen(
             }
         }
 
-        // All Videos Preview Carousel
+        // All Videos Preview Carousel (auto-discovered device videos)
         item {
             SectionHeader(
                 title = "${stringResource(R.string.all_videos)} (${videos.size})",
-                actionLabel = if (videos.isNotEmpty()) "See All" else stringResource(R.string.import_media),
-                onActionClick = if (videos.isNotEmpty()) onOpenAllVideos else onImportVideos
+                actionLabel = when {
+                    videos.isNotEmpty() -> "See All"
+                    !hasMediaPermission -> "Allow Access"
+                    else -> stringResource(R.string.import_media)
+                },
+                onActionClick = when {
+                    videos.isNotEmpty() -> onOpenAllVideos
+                    !hasMediaPermission -> onRequestMediaPermission
+                    else -> onImportVideos
+                }
             )
             if (videos.isNotEmpty()) {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(videos.take(12), key = { "av_${it.uri}" }) { video ->
+                    items(videos, key = { "av_${it.uri}" }) { video ->
                         HorizontalMediaCard(item = video, onClick = { onPlayVideo(video, videos) })
                     }
                 }
@@ -426,7 +440,7 @@ fun HomeScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(audioTracks.take(10), key = { "au_${it.uri}" }) { track ->
+                    items(audioTracks, key = { "au_${it.uri}" }) { track ->
                         LiquidGlassSurface(
                             modifier = Modifier.width(150.dp),
                             shape = RoundedCornerShape(20.dp),
