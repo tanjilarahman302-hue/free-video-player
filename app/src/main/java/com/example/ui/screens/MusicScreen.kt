@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -52,6 +55,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
 import com.example.data.model.MediaItemModel
+import com.example.data.model.PlaylistWithCount
 import com.example.ui.components.GlassEmptyState
 import com.example.ui.components.MediaCardAction
 import com.example.ui.components.MediaItemOverflowMenu
@@ -61,10 +65,13 @@ import com.example.ui.theme.LiquidGlassSurface
 import com.example.ui.theme.LocalGlassPalette
 import com.example.util.Formatters
 
+private enum class MusicTab { ALL, FAVORITES, PLAYLISTS }
+
 @Composable
 fun MusicScreen(
     tracks: List<MediaItemModel>,
     currentPlayingUri: String?,
+    playlists: List<PlaylistWithCount> = emptyList(),
     hasMediaPermission: Boolean = true,
     onRequestMediaPermission: () -> Unit = {},
     onImportAudio: () -> Unit,
@@ -73,14 +80,16 @@ fun MusicScreen(
     onToggleFavorite: (MediaItemModel) -> Unit,
     onMenuAction: (MediaItemModel, MediaCardAction) -> Unit,
     onOpenEqualizer: () -> Unit,
+    onOpenPlaylist: (Long) -> Unit = {},
+    onCreatePlaylist: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalGlassPalette.current
     val context = LocalContext.current
-    var showFavoritesOnly by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableStateOf(MusicTab.ALL) }
 
-    val displayed = remember(tracks, showFavoritesOnly) {
-        if (showFavoritesOnly) tracks.filter { it.isFavorite } else tracks
+    val displayed = remember(tracks, selectedTab) {
+        if (selectedTab == MusicTab.FAVORITES) tracks.filter { it.isFavorite } else tracks
     }
 
     Column(
@@ -96,7 +105,11 @@ fun MusicScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "${stringResource(R.string.nav_music)} (${displayed.size})",
+                text = if (selectedTab == MusicTab.PLAYLISTS) {
+                    "${stringResource(R.string.playlists)} (${playlists.size})"
+                } else {
+                    "${stringResource(R.string.nav_music)} (${displayed.size})"
+                },
                 style = MaterialTheme.typography.headlineSmall,
                 color = palette.textPrimary
             )
@@ -116,31 +129,122 @@ fun MusicScreen(
             }
         }
 
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            LiquidGlassPill(
-                text = "All Tracks",
-                selected = !showFavoritesOnly,
-                onClick = { showFavoritesOnly = false }
-            )
-            LiquidGlassPill(
-                text = "Favorites",
-                icon = Icons.Rounded.Favorite,
-                selected = showFavoritesOnly,
-                onClick = { showFavoritesOnly = true }
-            )
-            if (displayed.isNotEmpty()) {
+            item {
                 LiquidGlassPill(
-                    text = "Shuffle",
-                    icon = Icons.Rounded.Shuffle,
-                    onClick = { onShufflePlay(displayed) }
+                    text = "All Tracks",
+                    selected = selectedTab == MusicTab.ALL,
+                    onClick = { selectedTab = MusicTab.ALL }
                 )
+            }
+            item {
+                LiquidGlassPill(
+                    text = "Favorites",
+                    icon = Icons.Rounded.Favorite,
+                    selected = selectedTab == MusicTab.FAVORITES,
+                    onClick = { selectedTab = MusicTab.FAVORITES }
+                )
+            }
+            item {
+                LiquidGlassPill(
+                    text = stringResource(R.string.playlists),
+                    icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                    selected = selectedTab == MusicTab.PLAYLISTS,
+                    onClick = { selectedTab = MusicTab.PLAYLISTS },
+                    modifier = Modifier.testTag("music_playlists_pill")
+                )
+            }
+            if (selectedTab == MusicTab.PLAYLISTS) {
+                item {
+                    LiquidGlassPill(
+                        text = "New Playlist",
+                        icon = Icons.Rounded.Add,
+                        onClick = onCreatePlaylist,
+                        modifier = Modifier.testTag("music_new_playlist_pill")
+                    )
+                }
+            } else if (displayed.isNotEmpty()) {
+                item {
+                    LiquidGlassPill(
+                        text = "Shuffle",
+                        icon = Icons.Rounded.Shuffle,
+                        onClick = { onShufflePlay(displayed) }
+                    )
+                }
             }
         }
 
-        if (displayed.isEmpty()) {
+        if (selectedTab == MusicTab.PLAYLISTS) {
+            if (playlists.isEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                GlassEmptyState(
+                    icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                    title = "No Playlists Yet",
+                    subtitle = "Create playlists or add songs and videos from any menu.",
+                    primaryLabel = "Create Playlist",
+                    onPrimaryClick = onCreatePlaylist
+                )
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 140.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(playlists, key = { "music_pl_${it.id}" }) { pl ->
+                        LiquidGlassSurface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            onClick = { onOpenPlaylist(pl.id) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.accentSoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                                        contentDescription = null,
+                                        tint = palette.accent
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = pl.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${pl.itemCount} items • ${Formatters.formatDuration(pl.totalDurationMs)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "Open playlist",
+                                    tint = palette.textMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (displayed.isEmpty()) {
             Spacer(Modifier.height(16.dp))
             GlassEmptyState(
                 icon = Icons.Rounded.MusicNote,

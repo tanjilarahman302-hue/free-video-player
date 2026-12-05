@@ -509,12 +509,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteMediaItems(items: List<MediaItemModel>) {
+        if (items.isEmpty()) return
         viewModelScope.launch {
-            var count = 0
-            items.forEach { if (mediaRepo.deleteMedia(it).isSuccess) count++ }
-            clearSelection()
-            _storageOverview.value = mediaRepo.computeStorageOverview()
-            _uiMessages.emit("Removed $count item(s)")
+            _isVaultBusy.value = true
+            try {
+                val activeUri = playerController.uiState.value.currentItem?.uri
+                if (activeUri != null && items.any { it.uri == activeUri }) {
+                    playerController.stopAndClearQueue()
+                }
+                val result = mediaRepo.deleteMediaBatch(items)
+                clearSelection()
+                _storageOverview.value = mediaRepo.computeStorageOverview()
+                if (!result.consentPayload.isEmpty) {
+                    _pendingMediaDeleteRequests.emit(result.consentPayload)
+                }
+                if (result.immediateCount > 0) {
+                    _uiMessages.emit("Deleted ${result.immediateCount} item(s)")
+                } else if (result.consentPayload.isEmpty) {
+                    _uiMessages.emit(result.errorMessage ?: "Unable to delete selected item(s)")
+                }
+            } finally {
+                _isVaultBusy.value = false
+            }
+        }
+    }
+
+    fun onDeleteConsentResult(
+        approved: Boolean,
+        reason: com.example.data.repository.MediaRepository.DeleteConsentReason,
+        targetRecordUris: List<String>
+    ) {
+        viewModelScope.launch {
+            when (reason) {
+                com.example.data.repository.MediaRepository.DeleteConsentReason.VAULT_LOCK -> {
+                    mediaRepo.refreshLibrary()
+                    _storageOverview.value = mediaRepo.computeStorageOverview()
+                    if (approved) {
+                        _uiMessages.emit("Video locked and hidden from device gallery")
+                    } else {
+                        _uiMessages.emit("Hidden inside FREE VIDEO Vault (gallery copy kept)")
+                    }
+                }
+                com.example.data.repository.MediaRepository.DeleteConsentReason.PERMANENT_DELETE -> {
+                    if (approved) {
+                        mediaRepo.finalizeApprovedDeletes(targetRecordUris)
+                        _storageOverview.value = mediaRepo.computeStorageOverview()
+                        _uiMessages.emit("Deleted from device")
+                    } else {
+                        mediaRepo.refreshLibrary()
+                        _uiMessages.emit("Delete cancelled")
+                    }
+                }
+            }
         }
     }
 

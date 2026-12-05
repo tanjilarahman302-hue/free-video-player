@@ -52,12 +52,22 @@ class MediaRepository(
     private val _isScanning = MutableStateFlow(false)
     val isScanning: Flow<Boolean> = _isScanning
 
+    enum class DeleteConsentReason { VAULT_LOCK, PERMANENT_DELETE }
+
     data class DeleteConsentPayload(
         val mediaStoreUris: List<Uri> = emptyList(),
-        val recoverableSenders: List<IntentSender> = emptyList()
+        val recoverableSenders: List<IntentSender> = emptyList(),
+        val reason: DeleteConsentReason = DeleteConsentReason.VAULT_LOCK,
+        val targetRecordUris: List<String> = emptyList()
     ) {
         val isEmpty: Boolean get() = mediaStoreUris.isEmpty() && recoverableSenders.isEmpty()
     }
+
+    data class DeleteMediaBatchResult(
+        val immediateCount: Int,
+        val consentPayload: DeleteConsentPayload,
+        val errorMessage: String? = null
+    )
 
     private fun buildVaultExclusionSet(records: List<MediaRecordEntity>): Set<String> = buildSet {
         records.filter { it.isPrivateVault }.forEach { rec ->
@@ -474,18 +484,136 @@ class MediaRepository(
 
     suspend fun deleteMedia(item: MediaItemModel): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val uri = Uri.parse(item.uri)
-            if (!item.isNetworkStream) {
-                if (DocumentsContract.isDocumentUri(context, uri)) {
-                    DocumentsContract.deleteDocument(context.contentResolver, uri)
+            val res = deleteMediaBatch(listOf(item))
+            if (res.immediateCount == 0 && res.consentPayload.isEmpty && res.errorMessage != null) {
+                error(res.errorMessage)
+            }
+        }
+    }
+
+    suspend fun deleteMediaBatch(items: List<MediaItemModel>): DeleteMediaBatchResult = withContext(Dispatchers.IO) {
+        var immediateCount = 0
+        val pendingUris = mutableListOf<Uri>()
+        val pendingSenders = mutableListOf<IntentSender>()
+        val pendingRecordUris = mutableListOf<String>()
+        var lastError: String? = null
+
+        for (item in items) {
+            if (item.isNetworkStream) {
+                sourcesDao.deleteImportedMedia(item.uri)
+                recordDao.deleteByUri(item.uri)
+                scannedItems.update { list -> list.filterNot { it.uri == item.uri } }
+                immediateCount++
+                continue
+            }
+
+            val sourceUri = Uri.parse(item.uri)
+            val resolvedMediaStore = resolveUnderlyingMediaStoreUri(
+                uri = sourceUri,
+                displayNameHint = item.displayName,
+                sizeBytesHint = item.sizeBytes,
+                isVideoHint = item.mediaType == MediaType.VIDEO
+            )
+            val matchedUris = listOfNotNull(sourceUri, resolvedMediaStore)
+                .distinctBy { it.toString() }
+
+            var deletedLocally = false
+            // Try direct file or writable SAF document deletion first
+            if (sourceUri.scheme == "file") {
+                deletedLocally = sourceUri.path?.let {
+                    runCatching {
+                        val f = File(it)
+                        !f.exists() || f.delete()
+                    }.getOrDefault(false)
+                } ?: false
+            } else if (DocumentsContract.isDocumentUri(context, sourceUri) &&
+                sourceUri.authority != "com.android.providers.media.documents"
+            ) {
+                deletedLocally = runCatching {
+                    DocumentsContract.deleteDocument(context.contentResolver, sourceUri)
+                }.getOrDefault(false)
+            }
+
+            if (deletedLocally) {
+                // Best-effort cleanup of MediaStore index if a matching MediaStore row exists
+                resolvedMediaStore?.let { msUri ->
+                    runCatching { context.contentResolver.delete(msUri, null, null) }
+                }
+                val matchedStrs = matchedUris.map { it.toString() }.toSet()
+                matchedStrs.forEach { uriStr ->
+                    sourcesDao.deleteImportedMedia(uriStr)
+                    recordDao.deleteByUri(uriStr)
+                }
+                scannedItems.update { list -> list.filterNot { it.uri in matchedStrs } }
+                immediateCount++
+                continue
+            }
+
+            // Otherwise handle MediaStore deletion (immediate on <Q or owned files, consent prompt on Q/R+)
+            val msTargets = matchedUris.filter { isStandardMediaStoreItemUri(it) }
+            if (msTargets.isNotEmpty()) {
+                val consent = tryDeleteOriginalSources(msTargets)
+                if (consent.isEmpty) {
+                    // Check if at least one MediaStore row was removed immediately
+                    val stillExists = msTargets.any { mediaStoreRowExists(it) }
+                    if (!stillExists) {
+                        val matchedStrs = matchedUris.map { it.toString() }.toSet()
+                        matchedStrs.forEach { uriStr ->
+                            sourcesDao.deleteImportedMedia(uriStr)
+                            recordDao.deleteByUri(uriStr)
+                        }
+                        scannedItems.update { list -> list.filterNot { it.uri in matchedStrs } }
+                        immediateCount++
+                    } else {
+                        lastError = "Storage permission required to delete \"${item.title}\""
+                    }
                 } else {
-                    runCatching { context.contentResolver.delete(uri, null, null) }
+                    pendingUris.addAll(consent.mediaStoreUris)
+                    pendingSenders.addAll(consent.recoverableSenders)
+                    matchedUris.forEach { pendingRecordUris.add(it.toString()) }
+                }
+            } else {
+                // Imported/app-external fallback when no underlying MediaStore or writable SAF file exists
+                val removedImport = runCatching {
+                    sourcesDao.deleteImportedMedia(item.uri)
+                    recordDao.deleteByUri(item.uri)
+                    true
+                }.getOrDefault(false)
+                if (removedImport && item.isSafDocument) {
+                    scannedItems.update { list -> list.filterNot { it.uri == item.uri } }
+                    immediateCount++
+                } else {
+                    lastError = "Unable to delete \"${item.title}\" from source provider"
                 }
             }
-            sourcesDao.deleteImportedMedia(item.uri)
-            recordDao.deleteByUri(item.uri)
+        }
+
+        if (immediateCount > 0) {
             refreshLibrary()
         }
+
+        DeleteMediaBatchResult(
+            immediateCount = immediateCount,
+            consentPayload = DeleteConsentPayload(
+                mediaStoreUris = pendingUris.distinct(),
+                recoverableSenders = pendingSenders,
+                reason = DeleteConsentReason.PERMANENT_DELETE,
+                targetRecordUris = pendingRecordUris.distinct()
+            ),
+            errorMessage = lastError
+        )
+    }
+
+    suspend fun finalizeApprovedDeletes(uris: List<String>) = withContext(Dispatchers.IO) {
+        if (uris.isNotEmpty()) {
+            val uriSet = uris.toSet()
+            uriSet.forEach { uriStr ->
+                sourcesDao.deleteImportedMedia(uriStr)
+                recordDao.deleteByUri(uriStr)
+            }
+            scannedItems.update { list -> list.filterNot { it.uri in uriSet } }
+        }
+        refreshLibrary()
     }
 
     suspend fun moveItemToPrivateVault(item: MediaItemModel): Result<DeleteConsentPayload> = withContext(Dispatchers.IO) {

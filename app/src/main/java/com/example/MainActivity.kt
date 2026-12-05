@@ -35,13 +35,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Settings
@@ -109,7 +107,6 @@ import com.example.ui.components.RenameDialog
 import com.example.ui.screens.AudioPlayerScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.GlobalSearchScreen
-import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MusicScreen
 import com.example.ui.screens.PlaylistDetailScreen
 import com.example.ui.screens.PrivateVaultScreen
@@ -127,7 +124,6 @@ import com.example.ui.theme.LocalGlassPalette
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 
-@Serializable object HomeRoute
 @Serializable object VideosRoute
 @Serializable object FoldersRoute
 @Serializable object MusicRoute
@@ -479,10 +475,6 @@ private fun FreeVideoAppContent(
     val allMedia by viewModel.allMedia.collectAsStateWithLifecycle()
     val videos by viewModel.videos.collectAsStateWithLifecycle()
     val audioTracks by viewModel.audioTracks.collectAsStateWithLifecycle()
-    val continueWatching by viewModel.continueWatching.collectAsStateWithLifecycle()
-    val recentlyPlayed by viewModel.recentlyPlayed.collectAsStateWithLifecycle()
-    val recentlyAdded by viewModel.recentlyAdded.collectAsStateWithLifecycle()
-    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val vaultItemCount by viewModel.vaultItemCount.collectAsStateWithLifecycle()
@@ -550,29 +542,45 @@ private fun FreeVideoAppContent(
 
     // MediaStore delete consent on Android 10 (RecoverableSecurityException) & Android 11+ (createDeleteRequest)
     var remainingSenders by remember { mutableStateOf<List<android.content.IntentSender>>(emptyList()) }
+    var activeConsentReason by remember { mutableStateOf(com.example.data.repository.MediaRepository.DeleteConsentReason.VAULT_LOCK) }
+    var activeConsentRecordUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var anySenderApproved by remember { mutableStateOf(false) }
     var launchDeleteIntentSender by remember { mutableStateOf<((IntentSenderRequest) -> Unit)?>(null) }
     val mediaStoreDeleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult(),
         onResult = { result ->
+            val currentApproved = result.resultCode == android.app.Activity.RESULT_OK
+            val overallApproved = anySenderApproved || currentApproved
             if (remainingSenders.isNotEmpty()) {
+                anySenderApproved = overallApproved
                 val next = remainingSenders.first()
                 remainingSenders = remainingSenders.drop(1)
                 (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
                 runCatching {
                     launchDeleteIntentSender?.invoke(IntentSenderRequest.Builder(next).build())
+                }.onFailure {
+                    remainingSenders = emptyList()
+                    val reason = activeConsentReason
+                    val uris = activeConsentRecordUris
+                    activeConsentRecordUris = emptyList()
+                    anySenderApproved = false
+                    viewModel.onDeleteConsentResult(overallApproved, reason, uris)
                 }
-            }
-            viewModel.refreshLibrary()
-            if (result.resultCode == android.app.Activity.RESULT_OK) {
-                viewModel.emitUiMessage("Video locked and hidden from device gallery")
             } else {
-                viewModel.emitUiMessage("Hidden inside FREE VIDEO Vault (gallery copy kept)")
+                val reason = activeConsentReason
+                val uris = activeConsentRecordUris
+                activeConsentRecordUris = emptyList()
+                anySenderApproved = false
+                viewModel.onDeleteConsentResult(overallApproved, reason, uris)
             }
         }
     )
     launchDeleteIntentSender = { req -> mediaStoreDeleteLauncher.launch(req) }
     LaunchedEffect(Unit) {
         viewModel.pendingMediaDeleteRequests.collect { payload ->
+            activeConsentReason = payload.reason
+            activeConsentRecordUris = payload.targetRecordUris
+            anySenderApproved = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && payload.mediaStoreUris.isNotEmpty()) {
                 runCatching {
                     (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
@@ -584,7 +592,7 @@ private fun FreeVideoAppContent(
                         IntentSenderRequest.Builder(pendingIntent.intentSender).build()
                     )
                 }.onFailure {
-                    viewModel.emitUiMessage("Hidden inside FREE VIDEO Vault")
+                    viewModel.onDeleteConsentResult(false, payload.reason, payload.targetRecordUris)
                 }
             } else if (payload.recoverableSenders.isNotEmpty()) {
                 val first = payload.recoverableSenders.first()
@@ -594,6 +602,9 @@ private fun FreeVideoAppContent(
                     mediaStoreDeleteLauncher.launch(
                         IntentSenderRequest.Builder(first).build()
                     )
+                }.onFailure {
+                    remainingSenders = emptyList()
+                    viewModel.onDeleteConsentResult(false, payload.reason, payload.targetRecordUris)
                 }
             }
         }
@@ -632,15 +643,13 @@ private fun FreeVideoAppContent(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDest = navBackStackEntry?.destination
     val showBottomBar = !isInPipMode && currentDest != null && (
-        currentDest.hasRoute<HomeRoute>() ||
-            currentDest.hasRoute<VideosRoute>() ||
+        currentDest.hasRoute<VideosRoute>() ||
             currentDest.hasRoute<FoldersRoute>() ||
             currentDest.hasRoute<MusicRoute>() ||
             currentDest.hasRoute<SettingsRoute>()
         )
 
     val navItems = listOf(
-        GlassNavItem("home", stringResource(R.string.nav_home), Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
         GlassNavItem("videos", stringResource(R.string.nav_videos), Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary, "nav_videos"),
         GlassNavItem("folders", stringResource(R.string.nav_folders), Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_folders"),
         GlassNavItem("music", stringResource(R.string.nav_music), Icons.Rounded.MusicNote, Icons.Outlined.MusicNote, "nav_music"),
@@ -648,11 +657,10 @@ private fun FreeVideoAppContent(
     )
 
     val selectedTabRoute = when {
-        currentDest?.hasRoute<VideosRoute>() == true -> "videos"
         currentDest?.hasRoute<FoldersRoute>() == true -> "folders"
         currentDest?.hasRoute<MusicRoute>() == true -> "music"
         currentDest?.hasRoute<SettingsRoute>() == true -> "settings"
-        else -> "home"
+        else -> "videos"
     }
 
     val openVideoPlayer: (MediaItemModel, List<MediaItemModel>) -> Unit = { item, queue ->
@@ -711,7 +719,6 @@ private fun FreeVideoAppContent(
                             selectedRoute = selectedTabRoute,
                             onSelect = { tab ->
                                 val routeObj: Any = when (tab.route) {
-                                    "home" -> HomeRoute
                                     "videos" -> VideosRoute
                                     "folders" -> FoldersRoute
                                     "music" -> MusicRoute
@@ -732,50 +739,9 @@ private fun FreeVideoAppContent(
         ) { _ ->
             NavHost(
                 navController = navController,
-                startDestination = HomeRoute,
+                startDestination = VideosRoute,
                 modifier = Modifier.fillMaxSize()
             ) {
-                composable<HomeRoute> {
-                    HomeScreen(
-                        videos = videos,
-                        audioTracks = audioTracks,
-                        continueWatching = continueWatching,
-                        recentlyPlayed = recentlyPlayed,
-                        recentlyAdded = recentlyAdded,
-                        favorites = favorites,
-                        folders = folders,
-                        playlists = playlists,
-                        hasMediaPermission = hasMediaPermission,
-                        onRequestMediaPermission = requestMediaPermission,
-                        onOpenSearch = { navController.navigate(SearchRoute) },
-                        onOpenSettings = { navController.navigate(SettingsRoute) },
-                        onOpenAllVideos = { navController.navigate(VideosRoute) },
-                        onOpenFolders = { navController.navigate(FoldersRoute) },
-                        onOpenMusic = { navController.navigate(MusicRoute) },
-                        onOpenPlaylist = { id -> navController.navigate(PlaylistDetailRoute(id)) },
-                        onCreatePlaylist = { showCreatePlaylistDialog = true },
-                        onOpenNetworkDialog = { showNetworkDialog = true },
-                        onImportVideos = {
-                            (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
-                            videoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                            )
-                        },
-                        onAddFolder = {
-                            (activity as? MainActivity)?.suppressAutoLockForExternalFlow()
-                            folderTreeLauncher.launch(null)
-                        },
-                        onOpenVault = { navController.navigate(PrivateVaultRoute) },
-                        onClearHistory = { viewModel.clearWatchHistory() },
-                        onPlayVideo = openVideoPlayer,
-                        onPlayAudio = openAudioPlayer,
-                        onFolderClick = { folder ->
-                            selectedFolder = folder
-                            navController.navigate(FoldersRoute)
-                        }
-                    )
-                }
-
                 composable<VideosRoute> {
                     VideosScreen(
                         videos = videos,
@@ -852,6 +818,7 @@ private fun FreeVideoAppContent(
                     MusicScreen(
                         tracks = audioTracks,
                         currentPlayingUri = playbackState.currentItem?.uri,
+                        playlists = playlists,
                         hasMediaPermission = hasMediaPermission,
                         onRequestMediaPermission = requestMediaPermission,
                         onImportAudio = {
@@ -867,7 +834,9 @@ private fun FreeVideoAppContent(
                         },
                         onToggleFavorite = viewModel::toggleFavorite,
                         onMenuAction = handleCardMenuAction,
-                        onOpenEqualizer = { navController.navigate(AudioPlayerRoute) }
+                        onOpenEqualizer = { navController.navigate(AudioPlayerRoute) },
+                        onOpenPlaylist = { id -> navController.navigate(PlaylistDetailRoute(id)) },
+                        onCreatePlaylist = { showCreatePlaylistDialog = true }
                     )
                 }
 
