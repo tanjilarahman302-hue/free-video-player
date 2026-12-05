@@ -1,0 +1,6 @@
+{
+  "name": "FREE VIDEO",
+  "description": "Premium iOS Liquid Glass local and network media player with Media3 ExoPlayer, 5 glass themes, subtitles, playlists, PiP, and audio player.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

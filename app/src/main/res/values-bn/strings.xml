@@ -1,0 +1,73 @@
+<resources>
+    <string name="app_name">FREE VIDEO</string>
+    <string name="app_title">ফ্রি ভিডিও প্লেয়ার</string>
+    <string name="nav_home">হোম</string>
+    <string name="nav_videos">ভিডিও</string>
+    <string name="nav_folders">ফোল্ডার</string>
+    <string name="nav_music">মিউজিক</string>
+    <string name="nav_settings">সেটিংস</string>
+
+    <!-- Home -->
+    <string name="search_hint">ভিডিও, অডিও বা ফোল্ডার খুঁজুন…</string>
+    <string name="recently_played">সম্প্রতি প্লে করা</string>
+    <string name="continue_watching">দেখা চালিয়ে যান</string>
+    <string name="all_videos">সকল ভিডিও</string>
+    <string name="video_folders">ভিডিও ফোল্ডার</string>
+    <string name="music_and_audio">মিউজিক ও অডিও</string>
+    <string name="favorite_videos">পছন্দের ভিডিও</string>
+    <string name="playlists">প্লেলিস্ট</string>
+    <string name="storage_info">স্টোরেজ তথ্য</string>
+    <string name="recently_added">সম্প্রতি যোগ করা</string>
+    <string name="network_stream">নেটওয়ার্ক স্ট্রিম</string>
+    <string name="import_media">মিডিয়া যোগ করুন</string>
+    <string name="add_folder">ফোল্ডার যুক্ত করুন</string>
+    <string name="private_vault">প্রাইভেট ভল্ট</string>
+    <string name="watch_history">দেখার ইতিহাস</string>
+    <string name="clear_history">ইতিহাস মুছুন</string>
+
+    <!-- Library & Actions -->
+    <string name="sort_by">সাজান</string>
+    <string name="sort_name">নাম</string>
+    <string name="sort_date">তারিখ</string>
+    <string name="sort_size">আকার</string>
+    <string name="sort_duration">সময়কাল</string>
+    <string name="select_all">সব নির্বাচন</string>
+    <string name="add_to_favorites">পছন্দে যোগ</string>
+    <string name="add_to_playlist">প্লেলিস্টে যোগ</string>
+    <string name="share">শেয়ার</string>
+    <string name="rename">নাম পরিবর্তন</string>
+    <string name="delete">মুছুন</string>
+    <string name="details">বিস্তারিত</string>
+    <string name="refresh">রিফ্রেশ</string>
+
+    <!-- Player -->
+    <string name="playback_speed">গতি</string>
+    <string name="aspect_ratio">অ্যাসপেক্ট রেশিও</string>
+    <string name="subtitles">সাবটাইটেল</string>
+    <string name="audio_tracks">অডিও ট্র্যাক</string>
+    <string name="video_quality">ভিডিও মান</string>
+    <string name="sleep_timer">স্লিপ টাইমার</string>
+    <string name="equalizer">ইকুয়ালাইজার</string>
+    <string name="pip_mode">পিকচার-ইন-পিকচার</string>
+    <string name="lock_controls">কন্ট্রোল লক</string>
+    <string name="unlock_controls">আনলক</string>
+    <string name="import_subtitle">.SRT / .VTT যুক্ত করুন</string>
+    <string name="subtitle_delay">সিঙ্ক ডিলে</string>
+    <string name="subtitle_size">ফন্টের আকার</string>
+    <string name="subtitle_color">টেক্সট রঙ</string>
+    <string name="subtitle_position">অবস্থান</string>
+
+    <!-- Settings & Theme -->
+    <string name="appearance">থিম ও লিকুইড গ্লাস</string>
+    <string name="theme_editor">থিম এডিটর</string>
+    <string name="player_settings">প্লেয়ার সেটিংস</string>
+    <string name="audio_settings">অডিও সেটিংস</string>
+    <string name="subtitle_settings">সাবটাইটেল সেটিংস</string>
+    <string name="gesture_settings">জেসচার কন্ট্রোল</string>
+    <string name="language">ভাষা</string>
+    <string name="privacy_security">গোপনীয়তা ও নিরাপত্তা</string>
+    <string name="app_lock">অ্যাপ লক (বায়োমেট্রিক / পিন)</string>
+    <string name="storage_management">স্টোরেজ ও ক্যাশ</string>
+    <string name="about_app">FREE VIDEO সম্পর্কে</string>
+    <string name="clear_cache">ক্যাশ পরিষ্কার</string>
+</resources>
